@@ -1,84 +1,8 @@
+use crate::disks::Drive;
 use serde::Deserialize;
-use std::{path::Path, process::Command};
+use std::process::Command;
 
-#[derive(Deserialize, Debug, Clone)]
-pub struct Drive {
-    pub name: String,
-    pub model: Option<String>,
-    pub tran: Option<String>,
-    #[serde(deserialize_with = "byte_count")]
-    pub size: u64,
-}
-
-// Some util-linux versions quote byte counts in JSON.
-fn byte_count<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Bytes {
-        Number(u64),
-        Text(String),
-    }
-    match Bytes::deserialize(input)? {
-        Bytes::Number(n) => Ok(n),
-        Bytes::Text(s) => s.parse().map_err(serde::de::Error::custom),
-    }
-}
-
-impl Drive {
-    pub fn path(&self) -> String {
-        format!("/dev/{}", self.name)
-    }
-    pub fn title(&self) -> &str {
-        self.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.name)
-    }
-    pub fn bus(&self) -> &str {
-        match self.tran.as_deref() {
-            Some("nvme") => "NVMe",
-            Some("usb") => "USB",
-            Some("sata" | "ata") => "SATA",
-            Some(other) => other,
-            None => "Disk",
-        }
-    }
-}
-
-pub fn discover() -> Result<Vec<Drive>, String> {
-    let output = Command::new("lsblk")
-        .args(["-J", "-b", "-d", "-o", "NAME,MODEL,TRAN,SIZE"])
-        .output()
-        .map_err(|_| "lsblk çalıştırılamadı.")?;
-    if !output.status.success() {
-        return Err("Diskler listelenemedi.".into());
-    }
-    devices(&output.stdout)
-}
-
-fn devices(data: &[u8]) -> Result<Vec<Drive>, String> {
-    #[derive(Deserialize)]
-    struct List {
-        blockdevices: Vec<Drive>,
-    }
-    let list: List = serde_json::from_slice(data).map_err(|_| "lsblk çıktısı okunamadı.")?;
-    Ok(list
-        .blockdevices
-        .into_iter()
-        .filter(|d| {
-            !d.name.is_empty()
-                && d.name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                && !["loop", "ram", "zram", "sr", "dm-"]
-                    .iter()
-                    .any(|prefix| d.name.starts_with(prefix))
-        })
-        .collect())
-}
-
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub struct Report {
     pub model_name: Option<String>,
@@ -93,11 +17,10 @@ pub struct Report {
     pub nvme: Option<NvmeHealth>,
     pub ata_smart_data: Option<Ata>,
     pub ata_smart_attributes: Option<Attributes>,
-    #[serde(skip)]
     exit_bits: u8,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct NvmeHealth {
     pub percentage_used: Option<u8>,
     pub data_units_written: Option<u64>,
@@ -106,32 +29,32 @@ pub struct NvmeHealth {
     pub available_spare_threshold: Option<u8>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Capacity {
     pub bytes: u64,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Status {
     pub passed: Option<bool>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Temperature {
     pub current: Option<i32>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Power {
     pub hours: Option<u64>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Ata {
     pub self_test: Option<SelfTest>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct SelfTest {
     pub status: Option<TestStatus>,
     pub polling_minutes: Option<Minutes>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct TestStatus {
     string: Option<String>,
 }
@@ -168,17 +91,17 @@ impl TestStatus {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, serde::Serialize, Deserialize, Default)]
 pub struct Minutes {
     pub short: Option<u64>,
     pub extended: Option<u64>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Attributes {
     #[serde(default)]
     pub table: Vec<Attribute>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Attribute {
     pub id: u8,
     #[serde(default)]
@@ -188,7 +111,7 @@ pub struct Attribute {
     pub thresh: Option<u16>,
     pub raw: Option<Raw>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 pub struct Raw {
     string: Option<String>,
     value: Option<u64>,
@@ -310,16 +233,12 @@ impl Report {
 }
 
 pub fn read(drive: &Drive) -> Result<Report, String> {
-    let binary = ["/usr/sbin/smartctl", "/usr/bin/smartctl", "/sbin/smartctl"]
-        .into_iter()
-        .find(|s| Path::new(s).is_file())
-        .ok_or("smartctl bulunamadı. smartmontools paketini kurun.")?;
+    let binary = crate::deps::tool("smartctl")?;
     probe(drive, |args| {
-        let result = Command::new("pkexec")
-            .arg(binary)
+        let result = Command::new(&binary)
             .args(args)
             .output()
-            .map_err(|_| "pkexec çalıştırılamadı. Polkit kurulumunu kontrol edin.")?;
+            .map_err(|_| "smartctl çalıştırılamadı.")?;
         Ok((
             result.status.code().ok_or("Okuma kesildi.")? as u8,
             result.stdout,
@@ -345,10 +264,6 @@ fn probe(
         }
         args.push(&path);
         let (code, bytes) = run(&args)?;
-        // pkexec returns 126/127 without smartctl JSON on cancellation or denial.
-        if matches!(code, 126 | 127) && bytes.iter().all(u8::is_ascii_whitespace) {
-            return Err("Yetkilendirme iptal edildi veya erişim reddedildi.".into());
-        }
         if code & 3 != 0 {
             continue;
         }
@@ -381,6 +296,7 @@ mod tests {
             model: None,
             tran: Some(bus.into()),
             size: 1_000_000_000_000,
+            ..Default::default()
         }
     }
     #[test]
@@ -458,12 +374,12 @@ mod tests {
         assert_eq!(r.health().0, Health::Critical);
     }
     #[test]
-    fn stops_on_cancel() {
+    fn stops_on_command_error() {
         let mut count = 0;
         assert!(
             probe(&drive("usb"), |_| {
                 count += 1;
-                Ok((126, vec![]))
+                Err("smartctl çalıştırılamadı.".into())
             })
             .is_err()
         );
@@ -515,15 +431,5 @@ mod tests {
         .unwrap();
         assert_eq!(r.health().0, Health::Healthy);
         assert!(r.rows().is_empty());
-    }
-    #[test]
-    fn filters_virtual_and_invalid_names() {
-        let list = devices(
-            br#"{"blockdevices":[{"name":"sda","model":null,"size":1000000000000,"tran":"usb"},
-        {"name":"zram0","size":"1000000000"},{"name":"../x","size":0}]}"#,
-        )
-        .unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].bus(), "USB");
     }
 }
