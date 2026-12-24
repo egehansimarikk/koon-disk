@@ -1,0 +1,261 @@
+import { ListView } from "std-widgets.slint";
+
+export struct Device { title: string, path: string, bus: string, size: string }
+export struct Entry { code: string, label: string, info: string, current: string, worst: string, threshold: string, raw: string }
+export struct Stat { caption: string, value: string }
+export struct Details {
+    title: string, subtitle: string, status: string, note: string, level: int,
+    temp: string, celsius: int, hours: string, cycles: string, capacity: string,
+    loaded: bool, nvme: bool, stats: [Stat],
+    short-time: string, long-time: string, test-status: string,
+}
+
+component Label inherits Text {
+    color: #e8eef7;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+component Muted inherits Label { color: #a5b5c8; font-size: 13px; }
+component Glass inherits Rectangle {
+    background: #c3daff0c;
+    border-color: #cde2ff16;
+    border-width: 1px;
+    border-radius: 20px;
+}
+component Icon inherits Image {
+    width: 21px; height: 21px;
+    colorize: #85e3d2;
+}
+component Action inherits Rectangle {
+    in property <string> caption;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> available: true;
+    callback clicked();
+    height: 42px;
+    border-radius: 22px;
+    opacity: available ? 1 : 0.55;
+    background: primary ? (touch.has-hover ? #a4f7e6 : #83e6d1) : (touch.has-hover && available ? #ffffff22 : #ffffff0e);
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { if (available) {clicked();} }
+    HorizontalLayout {
+        padding-left: 17px; padding-right: 17px; spacing: 9px; alignment: center;
+        Icon { y: (parent.height - self.height) / 2; source: root.icon; colorize: root.primary ? #0a302e : #b7ccdf; width: 18px; height: 18px; }
+        Label { text: root.caption; color: root.primary ? #0a302e : #d1deed; font-weight: 600; }
+    }
+    touch := TouchArea {enabled: root.available; mouse-cursor: pointer; clicked => {root.clicked();}}
+}
+component Metric inherits Glass {
+    in property <string> caption;
+    in property <string> reading;
+    in property <image> icon;
+    in property <color> tint;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 17px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Icon { source: root.icon; colorize: root.tint; width: 18px; height: 18px; }
+            Muted { text: root.caption; }
+        }
+        Label {text: root.reading; font-size: 22px; font-weight: 600;}
+    }
+}
+component Tab inherits Rectangle {
+    in property <string> caption;
+    in property <bool> active;
+    callback clicked();
+    width: 148px;
+    Label { text: root.caption; horizontal-alignment: center; font-weight: 600;
+        color: root.active ? #8be6d3 : touch.has-hover ? #ffffff : #a5b5c8; }
+    if active: Rectangle { y: parent.height - 3px; height: 3px; background: #8be6d3; border-radius: 2px; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => {root.clicked();} }
+}
+component Cell inherits Label { width: 62px; horizontal-alignment: center; font-size: 13px; }
+export component MainWindow inherits Window {
+    title: "Kōon Disk";
+    min-width: 990px; min-height: 660px;
+    preferred-width: 1120px; preferred-height: 730px;
+    background: #0e141f;
+    in property <[Device]> drives;
+    in property <[Entry]> rows;
+    in property <Details> details;
+    in property <int> selected: -1;
+    in property <bool> busy;
+    in property <string> discovery-error;
+    callback select-drive(int);
+    callback scan();
+    callback read-smart();
+    private property <bool> table;
+    changed details => { if (root.details.nvme && root.rows.length == 0) { root.table = false; } }
+    private property <color> accent: details.level == 3 ? #ff978e : details.level == 2 ? #ffd087 : details.level == 1 ? #83edc4 : #91d9f8;
+
+    Rectangle { background: @linear-gradient(135deg, #162d35, #101925 45%, #211e36); }
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: 244px; background: #0b111ac4;
+            VerticalLayout {
+                padding: 16px; spacing: 16px;
+                HorizontalLayout {
+                    height: 64px; padding-left: 8px; spacing: 12px;
+                    Rectangle {
+                        y: 11px; width: 42px; height: 42px; border-radius: 14px; background: #84e6d1;
+                        Icon { source: @image-url("icons/disk.svg"); width: 26px; height: 26px; colorize: #113632; }
+                    }
+                    Label { text: "Kōon Disk"; font-weight: 700; font-size: 22px; }
+                }
+                Muted { text: "  DİSKLER  ·  " + root.drives.length; height: 24px; font-weight: 600; letter-spacing: 1px; }
+                ListView {
+                    for drive[i] in root.drives: Rectangle {
+                        height: 96px;
+                        Rectangle {
+                            height: 88px; border-radius: 16px;
+                            background: root.selected == i ? #73e6cf1d : hit.has-hover ? #ffffff10 : transparent;
+                            border-width: 1px; border-color: root.selected == i ? #73e6cf42 : #ffffff0c;
+                            VerticalLayout {
+                                padding: 13px; spacing: 6px;
+                                Label {text: drive.title; font-weight: 600;}
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    Rectangle {
+                                        width: 56px; height: 23px; border-radius: 7px; background: #82e4d522;
+                                        Label {text: drive.bus; color: #92ebd8; font-size: 11px; font-weight: 700; horizontal-alignment: center;}
+                                    }
+                                    Muted {text: drive.path; font-size: 12px; horizontal-stretch: 1;}
+                                    Muted {text: root.selected == i ? root.details.capacity : drive.size; horizontal-stretch: 0; horizontal-alignment: right; font-size: 12px;}
+                                }
+                            }
+                            hit := TouchArea {enabled: !root.busy; mouse-cursor: pointer; clicked => {root.select-drive(i); root.table = false;}}
+                        }
+                    }
+                }
+                Action { caption: "Yeniden tara"; icon: @image-url("icons/refresh.svg"); available: !root.busy; clicked => {root.scan(); root.table = false;} }
+            }
+        }
+        if selected < 0: Label { text: root.discovery-error; horizontal-alignment: center; }
+        if selected >= 0: VerticalLayout {
+            padding: 28px; spacing: 18px;
+            HorizontalLayout {
+                height: 60px; spacing: 12px;
+                VerticalLayout {
+                    spacing: 5px;
+                    Label {text: root.details.title; font-size: 24px; font-weight: 700;}
+                    Muted {text: root.details.subtitle;}
+                }
+                Action { width: 172px; caption: root.busy ? "Okunuyor…" : "SMART oku"; icon: @image-url("icons/pulse.svg"); primary: true; available: !root.busy; clicked => {root.read-smart();} }
+            }
+            Glass {
+                min-height: 152px; vertical-stretch: 1;
+                background: @linear-gradient(110deg, root.accent.with-alpha(0.16), #b6c3ff0a);
+                border-color: root.accent.with-alpha(0.22);
+                HorizontalLayout {
+                    padding: 24px; spacing: 22px;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2; width: 84px; height: 84px; border-radius: 42px; background: root.accent.with-alpha(0.12);
+                        Icon {width: 45px; height: 45px; colorize: root.accent; source: root.details.level > 1 ? @image-url("icons/alert.svg") : root.details.level == 1 ? @image-url("icons/shield.svg") : @image-url("icons/pulse.svg");}
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: 5px;
+                        Muted {text: "DİSK SAĞLIĞI"; letter-spacing: 1px; font-weight: 600;}
+                        Label {text: root.details.status; font-size: 31px; font-weight: 700; color: root.accent;}
+                        Label {text: root.details.note; wrap: word-wrap; color: #c9d7e6;}
+                    }
+                }
+            }
+            HorizontalLayout {
+                height: 104px; spacing: 12px;
+                Metric {
+                    caption: "Sıcaklık"; reading: root.details.temp; icon: @image-url("icons/temp.svg");
+                    tint: root.details.celsius >= 65 ? #ff978e : root.details.celsius >= 50 ? #ffd087 : #91d9f8;
+                    background: self.tint.with-alpha(root.details.celsius >= 50 ? 0.11 : 0.05);
+                    border-color: self.tint.with-alpha(root.details.celsius >= 50 ? 0.38 : 0.12);
+                }
+                Metric {caption: "Çalışma süresi"; reading: root.details.hours; icon: @image-url("icons/clock.svg"); tint: #9bcaff;}
+                Metric {caption: "Güç döngüsü"; reading: root.details.cycles; icon: @image-url("icons/power.svg"); tint: #c8adff;}
+                Metric {caption: "Kapasite"; reading: root.details.capacity; icon: @image-url("icons/disk.svg"); tint: #86e4c7;}
+            }
+            Rectangle {
+                height: 42px;
+                Rectangle {y: parent.height - 1px; height: 1px; background: #ffffff18;}
+                HorizontalLayout {
+                    alignment: start;
+                    Tab { caption: root.details.nvme ? "Dayanıklılık" : "Öz sınamalar"; active: !root.table; clicked => {root.table = false;} }
+                    if !root.details.nvme || root.rows.length > 0: Tab { caption: "SMART verileri"; active: root.table; clicked => {root.table = true;} }
+                }
+            }
+            if !table && root.details.nvme: Glass {
+                min-height: 145px; vertical-stretch: 2;
+                VerticalLayout {
+                    padding: 20px; spacing: 16px; alignment: center;
+                    Label {text: "NVMe dayanıklılığı"; font-size: 17px; font-weight: 600;}
+                    if root.details.stats.length > 0: HorizontalLayout {
+                        spacing: 12px;
+                        for stat in root.details.stats: VerticalLayout {
+                            spacing: 6px;
+                            Muted {text: stat.caption;}
+                            Label {text: stat.value; color: #92ebd8; font-weight: 600; font-size: 18px;}
+                        }
+                    }
+                    if root.details.stats.length == 0: Muted {
+                        text: root.details.loaded ? "Disk dayanıklılık verisi bildirmedi." : "Dayanıklılık verilerini görmek için SMART oku düğmesine basın.";
+                    }
+                    Muted {text: "ATA öz sınama süreleri NVMe diskler için geçerli değildir.";}
+                }
+            }
+            if !table && !root.details.nvme: Glass {
+                min-height: 145px; vertical-stretch: 2;
+                VerticalLayout {
+                    padding: 20px; spacing: 12px; alignment: center;
+                    Label {
+                        text: root.details.loaded ? "Son sınama: " + root.details.test-status : "Sınama bilgileri için SMART oku düğmesine basın.";
+                        font-size: 16px; font-weight: 600;
+                    }
+                    if root.details.short-time != "" || root.details.long-time != "": HorizontalLayout {
+                        spacing: 20px; alignment: start;
+                        Muted {text: "Tahmini süreler";}
+                        if root.details.short-time != "": Label {text: root.details.short-time; color: #92ebd8;}
+                        if root.details.long-time != "": Label {text: root.details.long-time; color: #92ebd8;}
+                    }
+                    if root.details.loaded && root.details.short-time == "" && root.details.long-time == "": Muted {
+                        text: "Disk tahmini sınama sürelerini bildirmedi.";
+                    }
+                    Muted {text: "Bu bölüm salt okunurdur. Buradan sınama başlatılamaz.";}
+                }
+            }
+            if table: Glass {
+                min-height: 145px; vertical-stretch: 2;
+                if root.rows.length == 0: Muted {text: "Gösterilecek ATA SMART verisi yok."; horizontal-alignment: center;}
+                if root.rows.length > 0: VerticalLayout {
+                    padding: 12px;
+                    HorizontalLayout {
+                        height: 30px; padding-right: 14px;
+                        Cell {width: 40px; text: "ID";}
+                        Muted {text: "Öznitelik"; width: 41%;}
+                        Cell {text: "Değer";} Cell {text: "En kötü";} Cell {text: "Eşik";}
+                        Muted {text: "Ham değer";}
+                    }
+                    ListView {
+                        for row in root.rows: Rectangle {
+                            min-height: 56px; preferred-height: 56px;
+                            Rectangle {y: 0px; height: 1px; background: #ffffff14;}
+                            HorizontalLayout {
+                                padding-top: 6px; padding-bottom: 6px;
+                                Cell {width: 40px; text: row.code; color: #83e6d1;}
+                                VerticalLayout {
+                                    width: 41%;
+                                    Label {text: row.label; wrap: word-wrap;}
+                                    Muted {text: row.info; wrap: word-wrap; font-size: 12px;}
+                                }
+                                Cell {text: row.current;} Cell {text: row.worst;} Cell {text: row.threshold;}
+                                Label {text: row.raw; wrap: word-wrap; font-size: 13px;}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
