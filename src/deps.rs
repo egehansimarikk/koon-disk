@@ -34,9 +34,11 @@ fn installer(release: &str) -> Option<&'static str> {
                     "debian" | "ubuntu" | "pika" | "pikaos" | "mint" | "linuxmint" => {
                         return Some("sudo apt install");
                     }
-                    "fedora" | "koon" | "koon-os" | "koonos" | "kōon" | "kōonos" | "kōon-os" => {
-                        return Some("sudo dnf install");
+                    // Kōon OS uses bootc. Do not fall back to ID_LIKE=fedora.
+                    "koon" | "koon-os" | "koonos" | "kōon" | "kōonos" | "kōon-os" => {
+                        return None;
                     }
+                    "fedora" => return Some("sudo dnf install"),
                     _ => {}
                 }
             }
@@ -108,7 +110,12 @@ mod tests {
         for id in ["debian", "ubuntu", "pika", "pikaos", "linuxmint"] {
             assert_eq!(installer(&format!("ID='{id}'")), Some("sudo apt install"));
         }
-        assert_eq!(installer("ID_LIKE=arch\nID=koon"), Some("sudo dnf install"));
+        for id in ["koon", "koon-os", "koonos", "kōon", "kōonos", "kōon-os"] {
+            let release = format!("ID_LIKE=fedora\nID={id}");
+            let (message, command) = check(&release, |name| name != "smartctl");
+            assert!(message.contains("smartctl"));
+            assert!(command.is_empty());
+        }
         assert_eq!(
             installer("ID=other\nID_LIKE=\"rhel fedora\""),
             Some("sudo dnf install")

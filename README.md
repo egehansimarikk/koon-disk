@@ -18,16 +18,18 @@
 
 ## Installation
 
-Choose an x86_64 asset from [GitHub Releases](https://github.com/egehansimarikk/koon-disk/releases). Run the matching command in the download directory for 0.1.2.
+For manual installation, download the matching x86_64 asset for version 0.1.2 from [GitHub Releases](https://github.com/egehansimarikk/koon-disk/releases). Run the command in your download directory.
 
-| System | Command |
+| System | Installation |
 | --- | --- |
 | Debian, Ubuntu, PikaOS, Mint | `sudo apt install ./koon-disk-0.1.2-amd64.deb` |
-| Fedora, mutable Kōon OS | `sudo dnf install ./koon-disk-0.1.2-x86_64.rpm` |
+| Fedora | `sudo dnf install ./koon-disk-0.1.2-x86_64.rpm` |
+| Kōon OS | Kōon OS is atomic (`bootc`). Do not install the `.rpm` with `dnf`. Use the `.tar.gz` installer in **Kōon Store** or **Kōon Hub**, or run it portably with `tar -xzf koon-disk-0.1.2-x86_64.tar.gz && ./koon-disk-0.1.2/koon-disk`. |
 | Arch, CachyOS | Download the release’s `PKGBUILD` to an empty directory, review it and run `makepkg -si` as a normal user with `base-devel` installed. |
 | Portable | `tar -xzf koon-disk-0.1.2-x86_64.tar.gz && ./koon-disk-0.1.2/koon-disk` |
 
-For rpm-ostree or bootc deployments, use the OS image or store when available.
+On other `rpm-ostree` or `bootc` systems, use the OS image or store when available.
+
 On startup the GUI checks GitHub’s latest release once in the background.
 It sends the application version in the User-Agent and no disk data. The notice
 offers a link or package instructions. It never installs updates automatically.
@@ -35,14 +37,14 @@ For locally built Arch packages, rebuild with the new release’s PKGBUILD.
 
 ## Runtime dependencies
 
-Packages declare their dependencies. For portable or source builds, use the matching command below and a desktop session with a Polkit authentication agent. The banner lists missing disk tools. Copy its command, install them in a terminal, then choose **Yeniden denetle**.
+Packages declare their dependencies. For portable or source builds, use the matching command below and a desktop session with a Polkit authentication agent. The banner lists missing disk tools. If the banner shows a command, run it in a terminal, then choose **Yeniden denetle**. On Kōon OS, check the OS image for missing tools.
 
 ```sh
 # Arch / CachyOS
 sudo pacman -S --needed util-linux polkit fontconfig libxkbcommon smartmontools parted udisks2 dosfstools e2fsprogs btrfs-progs ntfs-3g exfatprogs
 # Debian / Ubuntu / PikaOS / Mint
 sudo apt install util-linux pkexec libfontconfig1 libxkbcommon0 smartmontools parted udisks2 dosfstools e2fsprogs btrfs-progs ntfs-3g exfatprogs
-# Fedora / mutable Kōon OS
+# Fedora
 sudo dnf install util-linux polkit fontconfig libxkbcommon smartmontools parted udisks2 dosfstools e2fsprogs btrfs-progs ntfs-3g ntfsprogs exfatprogs
 ```
 
