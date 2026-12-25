@@ -2,6 +2,17 @@
 
 All notable changes to Kōon Disk are documented here.
 
+## [0.1.3]
+
+### Added
+
+- Queue partition changes in **Bekleyen İşlemler**, undo or clear pending entries and apply them in order. Follow each step in **Ayrıntılar**. A failure stops the batch and marks unattempted entries.
+- Preview queued changes on the partition map and cards. Create partitions in space freed by a pending shrink or deletion.
+- Grow or shrink unmounted ext4, single-device Btrfs, NTFS and FAT32 partitions from the right edge. The start sector stays fixed.
+- Preview aligned sizes, space gained or added and the remaining adjacent gap in **Yeniden Boyutlandır**. Confirm by typing the partition name.
+- Check optional tools per partition and show Turkish progress through the existing Polkit helper.
+- Recheck filesystem limits, disk identity, mount status and partition geometry before resizing. Protect system and EFI disks and stop on failed checks without replaying writes.
+
 ## [0.1.2]
 
 ### Added

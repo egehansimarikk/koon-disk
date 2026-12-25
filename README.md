@@ -4,7 +4,7 @@
 <h1 align="center">Kōon Disk</h1>
 <p align="center">
   <a href="https://github.com/egehansimarikk/koon-disk/actions/workflows/ci.yml"><img src="https://github.com/egehansimarikk/koon-disk/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-0.1.2-23786c" alt="Version 0.1.2">
+  <img src="https://img.shields.io/badge/version-0.1.3-23786c" alt="Version 0.1.3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
 </p>
 
@@ -18,15 +18,15 @@
 
 ## Installation
 
-For manual installation, download the matching x86_64 asset for version 0.1.2 from [GitHub Releases](https://github.com/egehansimarikk/koon-disk/releases). Run the command in your download directory.
+For manual installation, download the matching x86_64 asset for version 0.1.3 from [GitHub Releases](https://github.com/egehansimarikk/koon-disk/releases). Run the command in your download directory.
 
 | System | Installation |
 | --- | --- |
-| Debian, Ubuntu, PikaOS, Mint | `sudo apt install ./koon-disk-0.1.2-amd64.deb` |
-| Fedora | `sudo dnf install ./koon-disk-0.1.2-x86_64.rpm` |
-| Kōon OS | Kōon OS is atomic (`bootc`). Do not install the `.rpm` with `dnf`. Use the `.tar.gz` installer in **Kōon Store** or **Kōon Hub**, or run it portably with `tar -xzf koon-disk-0.1.2-x86_64.tar.gz && ./koon-disk-0.1.2/koon-disk`. |
+| Debian, Ubuntu, PikaOS, Mint | `sudo apt install ./koon-disk-0.1.3-amd64.deb` |
+| Fedora | `sudo dnf install ./koon-disk-0.1.3-x86_64.rpm` |
+| Kōon OS | Kōon OS is atomic (`bootc`). Do not install the `.rpm` with `dnf`. Use the `.tar.gz` installer in **Kōon Store** or **Kōon Hub**, or run it portably with `tar -xzf koon-disk-0.1.3-x86_64.tar.gz && ./koon-disk-0.1.3/koon-disk`. |
 | Arch, CachyOS | Download the release’s `PKGBUILD` to an empty directory, review it and run `makepkg -si` as a normal user with `base-devel` installed. |
-| Portable | `tar -xzf koon-disk-0.1.2-x86_64.tar.gz && ./koon-disk-0.1.2/koon-disk` |
+| Portable | `tar -xzf koon-disk-0.1.3-x86_64.tar.gz && ./koon-disk-0.1.3/koon-disk` |
 
 On other `rpm-ostree` or `bootc` systems, use the OS image or store when available.
 
@@ -94,7 +94,7 @@ Muted segments show estimated MiB-aligned free regions. Install UDisks2 (`udisks
 **Bağla**, **Ayır** and USB **Güvenli çıkar**. Unmount all volumes before
 powering off a USB disk or changing its partition table.
 
-Partition edits need GNU Parted and the formatter for the selected filesystem.
+Partition table edits need GNU Parted. Creating or formatting a filesystem also needs its formatter.
 
 | Filesystem | Command | Package |
 | --- | --- | --- |
@@ -119,11 +119,61 @@ Partition edits need GNU Parted and the formatter for the selected filesystem.
   device name to confirm any write. Keep the device connected throughout
   authorization and execution. Each operation refreshes the disk list.
 - **Sistem diski — korumalı** blocks writes across the entire disk for
-  `/`, `/boot`, `/boot/efi`, `/home` and active swap, including nested devices.
+  `/`, `/boot`, `/boot/efi`, `/efi` and active swap, including nested devices.
+  A separate mounted `/home` also blocks writes on its disk.
   Discovery uses `lsblk` with `MOUNTPOINTS`, Linux procfs and sysfs.
   Writes require a disk sequence number. The app rechecks the snapshot
   before invoking each write tool. This cannot prevent concurrent changes
   between verification and the tool accessing the device.
+
+### Pending operations
+
+Type the requested name and choose **Sıraya ekle** to queue a create, format,
+delete or resize. **Bekleyen İşlemler** lists changes across disks in order.
+Undo the last entry or clear the list before choosing **Uygula**. The queue
+lives in memory and disappears when the app closes. The map, cards and available
+space preview the queue for the selected disk. A gold line marks changed
+segments. Select a gap freed by a pending shrink or deletion to queue a new
+partition there. Apply before editing the same partition again or targeting a
+new partition. If the disk snapshot changes, the map falls back to the real
+layout. Review and clear stale entries before planning further changes.
+Mount, unmount and eject still run immediately.
+
+**Uygula** runs one operation at a time. **Ayrıntılar** shows recent stages
+and command summaries. Progress counts steps, not bytes. On failure, check
+the reported error and refreshed layout. Completed changes remain on disk,
+the failed operation may have partially succeeded and only unattempted
+entries remain marked **Uygulanmadı**. Review them before applying again.
+
+### Resize a partition
+
+Back up the disk and unmount **all** its volumes. Select **Boyutlandır** on
+the partition card. The helper reads the filesystem and checks the partition
+against Parted. Only the right edge can change. Growth uses the contiguous
+free space immediately after the partition. Moving the start is unsupported.
+Active system mounts and swap protect the entire backing disk. An NVMe
+name or an unmounted EFI or boot partition alone does not block resizing.
+
+| Filesystem | Optional resize tools | Constraints |
+| --- | --- | --- |
+| ext4 | `dumpe2fs`, `e2fsck`, `resize2fs` (e2fsprogs) | The forced check can repair filesystem errors. |
+| Btrfs | `btrfs` (btrfs-progs), util-linux mount tools and coreutils | Single device with ID 1. The helper checks it offline, then mounts it briefly in a private namespace for the resize. |
+| NTFS | `ntfsresize` (ntfs-3g or ntfsprogs) | Shut Windows down fully first. Shrinking requires a successful dry run. Let Windows check the volume afterwards. |
+| FAT32 | `fatresize`, `fsck.fat` (dosfstools) | Requires verifiable partition geometry from `fatresize -i`. |
+
+Missing tools disable resizing on the affected card. Rescan after installing
+them. Use **En küçük**, **Mevcut**, **En büyük**, the slider or decimal
+MB/GB input. Review the actual MiB-aligned result and remaining gap, then
+type the partition name to confirm. The minimum keeps at least 64 MiB or
+10% above measured usage or the filesystem estimate, whichever margin is
+larger. Btrfs counts allocated chunks. Filesystem tools may still refuse a size.
+
+The helper rechecks bounds before writing. It shrinks the filesystem before
+shortening the partition and grows the partition before expanding the
+filesystem. Some versions of `fatresize` commit both changes together.
+The helper verifies the resulting geometry before proceeding. These operations
+are not atomic. If interrupted, inspect the partition table and filesystem
+before attempting another change. The app never retries a write automatically.
 
 ## Interpretation
 
@@ -145,7 +195,7 @@ Partition edits need GNU Parted and the formatter for the selected filesystem.
 ## Development
 
 `src/disks.rs` handles discovery and protection checks. `src/partitions.rs`
-runs UDisks, Parted and formatters. `ui/partitions.slint` defines the list
+runs UDisks, Parted and formatters. `src/partitions/resize.rs` handles resize bounds and execution. `ui/partitions.slint` defines the list
 and dialogs. `src/smart.rs` handles smartctl invocation, JSON and health rules.
 `src/main.rs` runs commands off the UI thread and maps results to the Slint
 models defined in `ui/main.slint`. Tests use simulated command output and

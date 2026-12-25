@@ -28,6 +28,7 @@ pub struct Drive {
     #[serde(default)]
     pub children: Vec<Drive>,
     pub name: String,
+    pub kname: Option<String>,
     pub model: Option<String>,
     pub tran: Option<String>,
     #[serde(deserialize_with = "byte_count")]
@@ -88,7 +89,7 @@ impl Drive {
 }
 
 pub fn discover() -> Result<Vec<Drive>, String> {
-    const COLUMNS: &str = "NAME,MODEL,TRAN,SIZE,FSTYPE,FSVER,LABEL,MOUNTPOINTS,TYPE,PTTYPE,PARTTYPE,PARTUUID,UUID,SERIAL,START,RO,LOG-SEC,FSUSED,FSSIZE";
+    const COLUMNS: &str = "NAME,KNAME,MODEL,TRAN,SIZE,FSTYPE,FSVER,LABEL,MOUNTPOINTS,TYPE,PTTYPE,PARTTYPE,PARTUUID,UUID,SERIAL,START,RO,LOG-SEC,FSUSED,FSSIZE";
     let query = |cols: &str| {
         Command::new("/usr/bin/lsblk")
             .args(["-J", "-b", "-o", cols])
@@ -109,7 +110,13 @@ pub fn discover() -> Result<Vec<Drive>, String> {
     let mut disks = devices(&output.stdout)?;
     let swaps =
         std::fs::read_to_string("/proc/swaps").map_err(|_| "Etkin takas alanları okunamadı.")?;
+    let mounts =
+        std::fs::read_to_string("/proc/mounts").map_err(|_| "Bağlı dosya sistemleri okunamadı.")?;
+    let root = root_device(&mounts);
     for disk in &mut disks {
+        if let Some(name) = &root {
+            disk.mark_root(name);
+        }
         let base = Path::new("/sys/block").join(&disk.name);
         if disk.sequence.is_none() {
             disk.sequence = std::fs::read_to_string(base.join("diskseq"))
@@ -126,6 +133,18 @@ pub fn discover() -> Result<Vec<Drive>, String> {
         disk.mark_swap(&swaps);
     }
     Ok(disks)
+}
+
+// Btrfs subvolumes can have a different mount device number from the
+// underlying block device. Resolve the mount source, including mapper links.
+fn root_device(mounts: &str) -> Option<String> {
+    let source = mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let source = fields.next()?;
+        (fields.next()? == "/" && source.starts_with("/dev/")).then_some(source)
+    })?;
+    let path = std::fs::canonicalize(source).unwrap_or_else(|_| source.into());
+    path.strip_prefix("/dev/").ok()?.to_str().map(str::to_owned)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -155,6 +174,15 @@ fn devices(data: &[u8]) -> Result<Vec<Drive>, String> {
 }
 
 impl Drive {
+    fn mark_root(&mut self, name: &str) {
+        if self.kname.as_deref().unwrap_or(&self.name) == name && !self.mounts().any(|m| m == "/") {
+            self.mountpoints.push(Some("/".into()));
+        }
+        for child in &mut self.children {
+            child.mark_root(name);
+        }
+    }
+
     // lsblk reports active swap partitions as [SWAP], but not swap files.
     fn mark_swap(&mut self, swaps: &str) {
         for line in swaps.lines().skip(1) {
@@ -188,8 +216,11 @@ impl Drive {
     }
     pub fn system(&self) -> bool {
         self.mounts()
-            .any(|m| matches!(m, "/" | "/boot" | "/boot/efi" | "/home" | "[SWAP]"))
+            .any(|m| matches!(m, "/" | "/boot" | "/boot/efi" | "/efi" | "[SWAP]"))
             || self.children.iter().any(Self::system)
+    }
+    fn hosts_home(&self) -> bool {
+        self.mounts().any(|m| m == "/home") || self.children.iter().any(Self::hosts_home)
     }
     pub fn partitions(&self) -> impl Iterator<Item = &Self> {
         self.children.iter().filter(|p| p.kind == "part")
@@ -212,6 +243,7 @@ impl Drive {
         !self.ro
             && self.sequence.is_some()
             && !self.system()
+            && !self.hosts_home()
             && !self.mounted()
             && self.fstype.is_none()
     }
@@ -229,10 +261,13 @@ impl Drive {
         }
     }
     pub fn can_create(&self) -> bool {
+        self.can_create_with_count(self.children.len())
+    }
+    pub fn can_create_with_count(&self, count: usize) -> bool {
         self.writable()
             && self.idle()
             && self.simple_table()
-            && (self.pttype.as_deref() != Some("dos") || self.children.len() < 4)
+            && (self.pttype.as_deref() != Some("dos") || count < 4)
     }
     pub fn valid_child(&self, p: &Self) -> bool {
         let sep = if self.name.ends_with(|c: char| c.is_ascii_digit()) {
@@ -247,6 +282,7 @@ impl Drive {
     pub fn can_mount(&self, p: &Self) -> bool {
         self.valid_child(p)
             && !p.system()
+            && !p.hosts_home()
             && p.children.is_empty()
             && (p.mounted() || !matches!(p.fstype.as_deref(), None | Some("swap")))
     }
@@ -336,7 +372,15 @@ mod tests {
         let json = r#"{"blockdevices":[{"name":"nvme0n1","size":"4000000000","type":"disk","ro":false,"disk-seq":42,"mountpoints":[null],"pttype":"gpt","children":[
         {"name":"nvme0n1p1","size":2000000000,"type":"part","partn":1,"ro":false,"mountpoints":[null],"fstype":"vfat","fsver":"FAT32","label":"DATA"},
         {"name":"nvme0n1p2","size":1000000000,"type":"part","partn":2,"ro":false,"mountpoints":[],"children":[{"name":"vg-data","size":900000000,"type":"lvm","ro":false,"mountpoints":["/data",null,"TARGET"]}]}]}]}"#;
-        for mount in ["/", "/boot", "/boot/efi", "/home", "[SWAP]", "/home2"] {
+        for mount in [
+            "/",
+            "/boot",
+            "/boot/efi",
+            "/efi",
+            "/home",
+            "[SWAP]",
+            "/home2",
+        ] {
             let list = devices(json.replace("TARGET", mount).as_bytes()).unwrap();
             let d = &list[0];
             assert_eq!(d.partitions().count(), 2);
@@ -345,12 +389,30 @@ mod tests {
             assert_eq!(p.label.as_deref(), Some("DATA"));
             assert_eq!(p.size, 2_000_000_000);
             assert!(d.can_mount(p));
-            assert_eq!(d.system(), mount != "/home2");
+            assert_eq!(d.system(), !matches!(mount, "/home" | "/home2"));
             assert_eq!(d.can_format(p), mount == "/home2");
             assert!(!d.can_create());
             assert!(!d.can_delete(p));
         }
     }
+    #[test]
+    fn proc_root_reaches_the_disk_through_a_mapper() {
+        let mut disk = Drive {
+            children: vec![Drive {
+                name: "vg-root".into(),
+                kname: Some("dm-98765".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let root =
+            root_device("/dev/other /data ext4 rw 0 0\n/dev/dm-98765 / btrfs rw,subvol=/root 0 0")
+                .unwrap();
+        disk.mark_root(&root);
+        assert!(disk.system());
+        assert_eq!(disk.children[0].mounts().collect::<Vec<_>>(), ["/"]);
+    }
+
     #[test]
     fn filters_virtual_and_invalid_names() {
         let list = devices(

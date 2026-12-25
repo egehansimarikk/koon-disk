@@ -1,3 +1,4 @@
+pub mod resize;
 use crate::deps::tool;
 use crate::disks::{self, Drive};
 use std::process::Command;
@@ -9,7 +10,7 @@ const MIN_GAP: u64 = 4 * MIB;
 const MB: u64 = 1_000_000;
 const GB: u64 = 1_000_000_000;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub action: String,
@@ -40,6 +41,17 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
         program,
         msg.trim().chars().take(300).collect::<String>()
     ))
+}
+
+fn command_summary(program: &str, output: &str) -> String {
+    let line = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or("Tamamlandı");
+    let text: String = line.chars().filter(|c| !c.is_control()).take(160).collect();
+    format!("✓ {program} · {text}")
 }
 
 struct Format<'a> {
@@ -80,7 +92,7 @@ impl<'a> Format<'a> {
             args,
         })
     }
-    fn apply(&self, disk: &Drive, p: &Drive) -> Result<(), String> {
+    fn apply(&self, disk: &Drive, p: &Drive) -> Result<String, String> {
         if !disk.can_format(p) {
             return Err(BLOCKED.into());
         }
@@ -88,7 +100,7 @@ impl<'a> Format<'a> {
         let mut args = self.args.clone();
         args.push(&path);
         verify(disk)?;
-        run(&self.program, &args).map(|_| ())
+        run(&self.program, &args).map(|out| command_summary(&self.program, &out))
     }
 }
 
@@ -305,7 +317,7 @@ fn create(disk: &Drive, req: &Request, stage: &mut impl FnMut(&str)) -> Result<(
     let (start, end) = extent(&layout, allocation)?;
     verify(disk)?;
     stage("Bölüm tablosu güncelleniyor…");
-    run(
+    let output = run(
         &parted,
         &[
             "-s",
@@ -319,6 +331,7 @@ fn create(disk: &Drive, req: &Request, stage: &mut impl FnMut(&str)) -> Result<(
             &format!("{end}B"),
         ],
     )?;
+    stage(&command_summary("parted", &output));
     // Never guess the new partition number. Wait for kernel and udev metadata.
     stage("Yeni bölüm doğrulanıyor…");
     settle();
@@ -327,7 +340,7 @@ fn create(disk: &Drive, req: &Request, stage: &mut impl FnMut(&str)) -> Result<(
         let after = list.iter().find(|d| d.name == disk.name).ok_or(CHANGED)?;
         let new = created(disk, after, start, end).ok_or("Yeni bölüm doğrulanamadı.")?;
         stage("Dosya sistemi oluşturuluyor…");
-        format.apply(after, new)
+        format.apply(after, new).map(|line| stage(&line))
     })();
     result.map_err(|e| format!("Bölüm oluşturuldu ancak biçimlendirme tamamlanamadı. {e}"))
 }
@@ -372,11 +385,12 @@ pub fn execute(disk: &Drive, req: &Request, mut stage: impl FnMut(&str)) -> Resu
         "delete" if disk.can_delete(p) => {
             let number = p.partn.ok_or(BLOCKED)?.to_string();
             stage("Bölüm tablosu güncelleniyor…");
-            run(&tool("parted")?, &["-s", &disk.path(), "rm", &number])?;
+            let output = run(&tool("parted")?, &["-s", &disk.path(), "rm", &number])?;
+            stage(&command_summary("parted", &output));
         }
         "format" if disk.can_format(p) => {
             stage("Dosya sistemi oluşturuluyor…");
-            Format::new(&req.filesystem, &req.label)?.apply(disk, p)?
+            stage(&Format::new(&req.filesystem, &req.label)?.apply(disk, p)?)
         }
         _ => return Err(BLOCKED.into()),
     }

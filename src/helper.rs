@@ -1,4 +1,5 @@
 //! One authenticated child, one request at a time. Only workers wait for IPC.
+use crate::partitions::resize::{self, Bounds, ResizePartition};
 use crate::{disks::Drive, partitions, smart};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,12 +12,15 @@ use std::{
 #[serde(deny_unknown_fields)]
 enum Request {
     Smart(Drive),
+    ResizeBounds(Drive, String),
+    ResizePartition(Drive, ResizePartition),
     Write(Drive, partitions::Request),
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Ready,
+    Bounds(Bounds),
     Stage(String),
     Report(Box<smart::Report>),
     Done,
@@ -43,6 +47,13 @@ fn frame(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 
 fn dispatch(request: Request, out: &mut impl Write) -> Result<Reply, String> {
     match request {
+        Request::ResizeBounds(disk, target) => resize::bounds(&disk, &target).map(Reply::Bounds),
+        Request::ResizePartition(disk, req) => {
+            resize::execute(&disk, &req, |stage| {
+                let _ = send(&mut *out, &Reply::Stage(stage.into()));
+            })?;
+            Ok(Reply::Done)
+        }
         Request::Smart(disk) => {
             partitions::verify(&disk)?;
             smart::read(&disk).map(|r| Reply::Report(Box::new(r)))
@@ -136,7 +147,12 @@ fn exchange(
             Reply::Stage(text) => stage(text),
             reply @ Reply::Error(_) => return Ok(reply),
             reply @ Reply::Report(_) if matches!(request, Request::Smart(_)) => return Ok(reply),
-            Reply::Done if matches!(request, Request::Write(..)) => return Ok(Reply::Done),
+            reply @ Reply::Bounds(_) if matches!(request, Request::ResizeBounds(..)) => {
+                return Ok(reply);
+            }
+            Reply::Done if matches!(request, Request::Write(..) | Request::ResizePartition(..)) => {
+                return Ok(Reply::Done);
+            }
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -163,6 +179,17 @@ pub fn read(disk: Drive) -> Result<Box<smart::Report>, String> {
     }
 }
 
+pub fn bounds(disk: Drive, target: String) -> Result<Bounds, String> {
+    match call(Request::ResizeBounds(disk, target), |_| {})? {
+        Reply::Bounds(b) => Ok(b),
+        _ => unreachable!(),
+    }
+}
+
+pub fn resize(disk: Drive, req: ResizePartition, stage: impl FnMut(String)) -> Result<(), String> {
+    call(Request::ResizePartition(disk, req), stage).map(|_| ())
+}
+
 pub fn write(
     disk: Drive,
     operation: partitions::Request,
@@ -174,6 +201,43 @@ pub fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_protocol_and_confirmation() {
+        let extent = partitions::Extent {
+            start: 1 << 20,
+            len: 512 << 20,
+        };
+        let op = ResizePartition {
+            target: "sdb1".into(),
+            confirmation: "sdb".into(),
+            extent,
+        };
+        let mut buf = Vec::new();
+        send(
+            &mut buf,
+            &Request::ResizeBounds(Drive::default(), op.target.clone()),
+        )
+        .unwrap();
+        send(&mut buf, &Request::ResizePartition(Drive::default(), op)).unwrap();
+        let mut input = buf.as_slice();
+        let first: Request = serde_json::from_slice(&frame(&mut input).unwrap().unwrap()).unwrap();
+        assert!(matches!(first,Request::ResizeBounds(_,name) if name=="sdb1"));
+        let second: Request = serde_json::from_slice(&frame(&mut input).unwrap().unwrap()).unwrap();
+        assert!(matches!(&second,Request::ResizePartition(_,r) if r.extent==extent));
+        assert_eq!(
+            dispatch(second, &mut Vec::new()).err().unwrap(),
+            "Aygıt adı eşleşmiyor."
+        );
+        let b = Bounds {
+            current: extent,
+            min_bytes: 128 << 20,
+            max_bytes: 1024 << 20,
+        };
+        let mut buf = Vec::new();
+        send(&mut buf, &Reply::Bounds(b)).unwrap();
+        assert!(matches!(receive(&mut buf.as_slice()),Ok(Reply::Bounds(v)) if v==b));
+    }
 
     fn write_request() -> Request {
         Request::Write(

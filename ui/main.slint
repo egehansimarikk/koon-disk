@@ -1,6 +1,6 @@
-import { Preview, Segment, Partition, Partitions, PartitionDialog } from "partitions.slint";
-export { Preview, Segment, Partition }
-import { Palette, ListView } from "std-widgets.slint";
+import { Preview, LegendItem, Segment, Partition, Partitions, PendingBar, PartitionDialog } from "partitions.slint";
+export { Preview, LegendItem, Segment, Partition }
+import { Palette, ListView, TextEdit } from "std-widgets.slint";
 
 export struct Device { title: string, path: string, bus: string, size: string }
 export struct Entry { code: string, label: string, info: string, current: string, worst: string, threshold: string, raw: string }
@@ -92,6 +92,16 @@ export component MainWindow inherits Window {
     in property <bool> authorizing;
     in property <string> auth-error;
     in property <string> stage;
+    in property <[string]> pending;
+    callback apply-pending();
+    callback undo-pending();
+    callback clear-pending();
+    in-out property <string> progress-title;
+    in property <string> progress-summary;
+    in property <string> progress-log;
+    in property <string> progress-error;
+    in property <string> step;
+    in property <float> progress;
     callback unlock();
     private property <string> toast;
     private property <bool> showing-toast;
@@ -117,10 +127,18 @@ export component MainWindow inherits Window {
     in property <bool> can-create;
     in property <[Segment]> segments;
     in property <string> free-label;
+    in property <string> disk-total;
+    in property <[LegendItem]> legend;
     in property <[string]> gap-choices;
     in property <int> largest;
     private property <int> region: -1;
     pure callback preview(int,string,bool,float) -> Preview;
+    callback inspect-resize(string);
+    pure callback resize-preview(string,bool,float) -> Preview;
+    public function open-resize() {
+        action = "resize";
+        dialog-open = true;
+    }
     callback operate(string,string,string,string,string,string,int);
     private property <string> action;
     private property <string> target;
@@ -206,11 +224,20 @@ export component MainWindow inherits Window {
                 }
             }
             if partitions-open: Partitions {
+                previewing: root.pending.length > 0; disk-total: root.disk-total; legend: root.legend;
                 segments: root.segments; free-label: root.free-label; largest: root.largest;
                 parts: root.parts; disk-name: root.disk-name; info: root.disk-info; feedback: root.feedback;
                 usb: root.usb; busy: root.busy || root.action != ""; authorized: root.authorized; can-create: root.authorized && root.can-create; can-eject: root.can-eject;
                 operate(a,t,c,f,l,g) => { root.operate(a,t,c,f,l,g,-1); }
-                ask(a,t,s,r) => { root.region = r; root.target = t; root.part-size = s; root.action = a; root.dialog-open = true; }
+                ask(a,t,s,r) => { root.region = r; root.target = t; root.part-size = s;
+                    if (a == "resize") { root.inspect-resize(t); }
+                    else { root.action = a; root.dialog-open = true; } }
+            }
+            if partitions-open && pending.length > 0: PendingBar {
+                items: root.pending; busy: root.busy || root.action != ""; authorized: root.authorized;
+                undo => { root.undo-pending(); }
+                clear => { root.clear-pending(); }
+                apply => { root.apply-pending(); }
             }
             if !partitions-open: Glass {
                 min-height: 152px; vertical-stretch: 1;
@@ -367,7 +394,7 @@ export component MainWindow inherits Window {
     if action != "": PartitionDialog {
         opened: root.dialog-open;
         gap-choices: root.gap-choices; region <=> root.region;
-        preview(input,gb,ratio) => { return root.preview(root.region,input,gb,ratio); }
+        preview(input,gb,ratio) => { return root.action == "resize" ? root.resize-preview(input,gb,ratio) : root.preview(root.region,input,gb,ratio); }
         action: root.action; target: root.target; size: root.part-size;
         close => { root.dialog-open = false; }
         submit(c,f,l,g) => {
@@ -377,7 +404,47 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if stage != "": Rectangle {
+    if progress-title != "": progress-panel := Rectangle {
+        background: #060912ba;
+        TouchArea {}
+        private property <bool> expanded;
+        Glass {
+            width: 620px; height: 298px + (parent.expanded ? 174px : 0px) + (root.progress-error != "" ? 124px : 0px);
+            background: #1c293b; border-color: #ffffff32;
+            VerticalLayout {
+                padding: 24px; spacing: 12px;
+                HorizontalLayout {
+                    height: 32px;
+                    Label { text: root.progress-title; font-size: 20px; font-weight: 700; }
+                    Label { text: root.step; color: #92ebd8; horizontal-alignment: right; }
+                }
+                Label { text: root.progress-summary; wrap: word-wrap; height: 52px; font-size: 16px; }
+                Label {
+                    text: root.progress-error != "" ? "İşlem durduruldu" : root.stage != "" ? root.stage : "Tüm işlemler tamamlandı";
+                    color: root.progress-error != "" ? #ffaaa0 : #92ebd8; font-weight: 600;
+                }
+                Rectangle {
+                    height: 7px; border-radius: 4px; background: #ffffff20;
+                    Rectangle {
+                        x: 0px; width: parent.width * root.progress; border-radius: 4px;
+                        background: root.progress-error != "" ? #ff978e : #83e6d1;
+                        animate width {duration: 180ms;}
+                    }
+                }
+                if root.progress-error != "": TextEdit { height: 112px; read-only: true; text: root.progress-error; wrap: word-wrap; }
+                HorizontalLayout {
+                    height: 42px;
+                    Action { width: 176px; caption: progress-panel.expanded ? "Ayrıntıları gizle" : "Ayrıntılar"; icon: @image-url("icons/test.svg");
+                        clicked => { progress-panel.expanded = !progress-panel.expanded; } }
+                    Rectangle {}
+                    if root.stage == "": Action { width: 140px; caption: "Kapat"; primary: true; icon: @image-url("icons/close.svg");
+                        clicked => {root.progress-title = "";} }
+                }
+                if progress-panel.expanded: TextEdit { height: 162px; read-only: true; text: root.progress-log; wrap: word-wrap; }
+            }
+        }
+    }
+    if stage != "" && progress-title == "": Rectangle {
         background: #06091288;
         TouchArea {}
         Glass {

@@ -2,9 +2,11 @@ mod deps;
 mod disks;
 mod helper;
 mod partitions;
+mod pending;
 mod smart;
 mod updater;
 use disks::Drive;
+use partitions::resize;
 
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 use smart::{Health, Report};
@@ -138,7 +140,7 @@ fn present(ui: &MainWindow, drive: &Drive, report: Option<&Report>, status: &str
 }
 
 fn tint(fs: &str) -> slint::Color {
-    let rgb = match fs {
+    let rgb = match fs.to_ascii_lowercase().as_str() {
         "ext4" => 0x83e6d1,
         "btrfs" => 0xb4a0ff,
         "exfat" => 0xffba89,
@@ -173,10 +175,84 @@ fn preview(layout: &partitions::Layout, index: i32, input: &str, gb: bool, ratio
     }
 }
 
-fn show_partitions(ui: &MainWindow, d: &Drive) {
+fn resize_preview(b: resize::Bounds, text: &str, gb: bool, ratio: f32) -> Preview {
+    let extent = |len| partitions::Extent { len, ..b.current };
+    let span = b.max_bytes - b.min_bytes;
+    let len = if ratio == -2. || text == b.current.decimal(gb) {
+        b.current.len
+    } else if (0.0..=1.0).contains(&ratio) {
+        let raw = b.min_bytes + (span as f64 * ratio as f64).round() as u64;
+        if ratio == 1. {
+            b.max_bytes
+        } else {
+            (raw / (1 << 20) * (1 << 20)).max(b.min_bytes)
+        }
+    } else {
+        let Some(v) = extent(b.max_bytes)
+            .sized(text, gb, -1.)
+            .filter(|v| v.len >= b.min_bytes)
+        else {
+            return Preview {
+                feedback: format!(
+                    "Geçerli aralık: {} – {}",
+                    extent(b.min_bytes).label(),
+                    extent(b.max_bytes).label()
+                )
+                .into(),
+                ..Default::default()
+            };
+        };
+        v.len
+    };
+    let selection = extent(len);
+    let delta = if len < b.current.len {
+        "Kazanılacak boş alan"
+    } else {
+        "Eklenecek alan"
+    };
+    Preview {
+        mb: selection.decimal(false).into(),
+        gb: selection.decimal(true).into(),
+        default_gb: selection.use_gb(),
+        ratio: (len - b.min_bytes) as f32 / span as f32,
+        feedback: format!(
+            "Yeni boyut: {}\n{delta}: {}\nSağda kalan boş alan: {}",
+            selection.label(),
+            extent(len.abs_diff(b.current.len)).label(),
+            extent(b.max_bytes - len).label()
+        )
+        .into(),
+    }
+}
+
+fn show_partitions(ui: &MainWindow, real: &Drive, queue: &pending::Queue) {
+    let view = queue.preview(real);
+    let d = &view.disk;
+    let original = partitions::Layout::new(real);
+    let previewing = !view.changed.is_empty();
+    let mut legend = Vec::new();
     let rows: Vec<_> = d
         .partitions()
         .map(|p| {
+            let old = real.partitions().find(|part| part.name == p.name);
+            let pending = view.changed.contains(&p.name);
+            let editable = !pending && !view.stale;
+            let size = capacity(p.size.into());
+            let size = match old {
+                Some(before) if before.size != p.size => {
+                    format!("{} → {size}", capacity(before.size.into())).into()
+                }
+                _ => size,
+            };
+            if !legend
+                .iter()
+                .any(|item: &LegendItem| item.fs.eq_ignore_ascii_case(p.badge()))
+            {
+                legend.push(LegendItem {
+                    fs: p.badge().into(),
+                    tint: tint(p.badge()),
+                });
+            }
             let mounts = p.mounts().collect::<Vec<_>>().join(" · ");
             let usage = p
                 .fsused
@@ -191,7 +267,9 @@ fn show_partitions(ui: &MainWindow, d: &Drive) {
                     .unwrap_or_default(),
                 fraction: usage.map_or(0., |(used, total)| used as f32 / total as f32),
                 name: p.name.as_str().into(),
-                size: capacity(p.size.into()),
+                size,
+                pending,
+                created: old.is_none(),
                 fs: p.badge().into(),
                 label: p.label.as_deref().unwrap_or("Etiketsiz").into(),
                 mounts: if mounts.is_empty() {
@@ -199,18 +277,39 @@ fn show_partitions(ui: &MainWindow, d: &Drive) {
                 } else {
                     mounts.into()
                 },
+                resize_hint: if pending {
+                    SharedString::default()
+                } else if view.stale {
+                    "Disk değişti. Bekleyen işlemleri gözden geçirin.".into()
+                } else {
+                    resize::eligible(real, p)
+                        .and_then(|_| deps::resize_tools(p.badge()))
+                        .err()
+                        .unwrap_or_default()
+                        .into()
+                },
                 mounted: p.mounted(),
-                can_mount: d.can_mount(p),
-                can_format: d.can_format(p),
-                can_delete: d.can_delete(p),
+                can_mount: editable && real.can_mount(p),
+                can_format: editable && real.can_format(p),
+                can_delete: editable && real.can_delete(p),
             }
         })
         .collect();
+    ui.set_legend(Rc::new(VecModel::from(legend)).into());
+    ui.set_disk_total(format!("Toplam {}", capacity(real.size.into())).into());
     let layout = partitions::Layout::new(d);
     ui.set_free_label(layout.as_ref().map_or_else(
         || "Disk düzeni belirlenemedi".into(),
         |l| {
-            if l.free == 0 {
+            if view.stale {
+                "Disk değişti · Gerçek düzen gösteriliyor".into()
+            } else if previewing {
+                format!(
+                    "Önizleme: {} ayrılmamış alan kalacak",
+                    capacity(l.free.into())
+                )
+                .into()
+            } else if l.free == 0 {
                 "Kullanılabilir ayrılmamış alan yok".into()
             } else {
                 format!("Ayrılmamış alan: {}", capacity(l.free.into())).into()
@@ -231,14 +330,23 @@ fn show_partitions(ui: &MainWindow, d: &Drive) {
                 choices.push(s.range.choice().into());
             }
             Segment {
+                pending: part.map_or_else(
+                    || {
+                        previewing
+                            && !original
+                                .as_ref()
+                                .is_some_and(|l| l.gaps().any(|g| g == s.range))
+                    },
+                    |p| p.pending,
+                ),
                 gap_index,
                 offset,
                 fraction,
                 row: s.part.map_or(-1, |i| i as i32),
                 tint: part.map_or(slint::Color::from_rgb_u8(62, 76, 96), |p| p.tint),
                 title: part.map_or_else(
-                    || capacity(s.range.len.into()),
-                    |p| format!("{} · {}", p.name, p.fs).into(),
+                    || format!("{} · Ayrılmamış", capacity(s.range.len.into())).into(),
+                    |p| format!("{} · {} · {}", p.name, p.fs, capacity(s.range.len.into())).into(),
                 ),
             }
         })
@@ -268,16 +376,18 @@ fn show_partitions(ui: &MainWindow, d: &Drive) {
     ui.set_disk_name(d.name.as_str().into());
     ui.set_usb(d.tran.as_deref() == Some("usb"));
     ui.set_can_eject(d.can_eject());
-    ui.set_can_create(d.can_create() && largest >= 0);
+    ui.set_can_create(view.can_create(real) && largest >= 0);
     ui.set_disk_info(if d.system() {
         "Sistem diski — korumalı".into()
     } else if !d.writable() {
         "Disk yazmaya karşı korumalı".into()
     } else if !d.idle() {
         "Tabloyu değiştirmek için tüm bölümleri ayırın.".into()
-    } else if !d.simple_table() {
+    } else if !real.simple_table() {
         "GPT veya basit MBR tablosu gerekli.".into()
-    } else if !d.can_create() {
+    } else if view.stale {
+        "Bekleyen işlemleri denetleyin.".into()
+    } else if !view.can_create(real) {
         "MBR bölüm sınırına ulaşıldı.".into()
     } else if d.pttype.as_deref() == Some("gpt") {
         "GPT".into()
@@ -286,9 +396,132 @@ fn show_partitions(ui: &MainWindow, d: &Drive) {
     });
 }
 
-fn bind_drives(ui: &MainWindow, list: Vec<Drive>) {
+type Pending = std::sync::Arc<std::sync::Mutex<pending::Queue>>;
+
+fn show_queue(ui: &MainWindow, queue: &pending::Queue) {
+    ui.set_pending(Rc::new(VecModel::from(queue.lines())).into());
+}
+
+fn bind_queue(ui: &MainWindow, queue: Pending) {
+    let weak = ui.as_weak();
+    ui.on_apply_pending(move || {
+        let ui = weak.unwrap();
+        if ui.get_busy() || !ui.get_authorized() {
+            return;
+        }
+        let mut batch = std::mem::take(&mut *queue.lock().unwrap());
+        let total = batch.len();
+        if total == 0 {
+            return;
+        }
+        ui.set_busy(true);
+        ui.set_stage("İşlemler hazırlanıyor…".into());
+        ui.set_progress_error("".into());
+        ui.set_progress_log("".into());
+        ui.set_progress(0.);
+        let preferred = ui.get_disk_name().to_string();
+        let queue = queue.clone();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let mut log = std::collections::VecDeque::new();
+            let mut discovery = None;
+            let result = batch.apply(|index, entry| {
+                let title = format!("{}  ·  İşlem {index} / {total}", entry.title);
+                let summary = entry.summary.clone();
+                log.push_front(format!("{index}. {summary}"));
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_progress_title(title.into());
+                    ui.set_progress_summary(summary.into());
+                });
+                let mut step = 0;
+                let steps = entry.steps();
+                let mut report = |line: String| {
+                    let output = line.starts_with('✓');
+                    if !output {
+                        step += 1;
+                    }
+                    log.push_front(line.clone());
+                    log.truncate(48);
+                    let recent = log.make_contiguous().join("\n");
+                    let fraction =
+                        ((index - 1) as f32 + (step - 1) as f32 / steps as f32) / total as f32;
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if !output {
+                            ui.set_stage(line.into());
+                            ui.set_step(format!("Adım {step} / {steps}").into());
+                            ui.set_progress(fraction);
+                        }
+                        ui.set_progress_log(recent.into());
+                    });
+                };
+                report("Aygıt doğrulanıyor…".into());
+                let result = entry.execute(&mut report);
+                if result.is_ok() {
+                    report("Disk düzeni doğrulanıyor…".into());
+                }
+                partitions::settle();
+                discovery = Some(disks::discover());
+                result?;
+                discovery
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .iter()
+                    .find(|d| d.name == entry.disk.name)
+                    .cloned()
+                    .ok_or_else(|| "İşlem sonrası disk bulunamadı.".into())
+            });
+            let connected = helper::connected();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_authorized(connected);
+                ui.set_stage("".into());
+                if let Err(error) = result {
+                    ui.set_progress_error(
+                        format!("{error}\n{} işlem uygulanmadı.", batch.len()).into(),
+                    );
+                } else {
+                    ui.set_progress(1.);
+                }
+                show_queue(&ui, &batch);
+                *queue.lock().unwrap() = batch;
+                update(&ui, discovery.unwrap(), &preferred, "", queue);
+            });
+        });
+    });
+}
+
+fn bind_drives(ui: &MainWindow, list: Vec<Drive>, queue: Pending) {
     let drives = Rc::new(list);
+    for clear in [false, true] {
+        let weak = ui.as_weak();
+        let queue = queue.clone();
+        let drives = drives.clone();
+        let edit = move || {
+            let ui = weak.unwrap();
+            if ui.get_busy() {
+                return;
+            }
+            let mut q = queue.lock().unwrap();
+            if clear {
+                q.clear()
+            } else {
+                q.undo()
+            }
+            show_queue(&ui, &q);
+            if let Some(d) = drives.get(ui.get_selected() as usize) {
+                show_partitions(&ui, d, &q);
+                ui.set_feedback("".into());
+            }
+        };
+        if clear {
+            ui.on_clear_pending(edit)
+        } else {
+            ui.on_undo_pending(edit)
+        }
+    }
     ui.on_select_drive({
+        let queue = queue.clone();
         let weak = ui.as_weak();
         let drives = drives.clone();
         move |index| {
@@ -299,9 +532,47 @@ fn bind_drives(ui: &MainWindow, list: Vec<Drive>) {
             if let Some(drive) = drives.get(index as usize) {
                 ui.set_selected(index);
                 ui.set_feedback("".into());
-                show_partitions(&ui, drive);
+                show_partitions(&ui, drive, &queue.lock().unwrap());
                 present(&ui, drive, None, "Okumaya hazır", "");
             }
+        }
+    });
+    ui.on_inspect_resize({
+        let queue = queue.clone();
+        let weak = ui.as_weak();
+        let drives = drives.clone();
+        move |target| {
+            let ui = weak.unwrap();
+            if ui.get_busy() || !ui.get_authorized() {
+                return;
+            }
+            let Some(disk) = drives.get(ui.get_selected() as usize).cloned() else {
+                return;
+            };
+            ui.set_busy(true);
+            ui.set_feedback("".into());
+            let view = queue.lock().unwrap().preview(&disk);
+            ui.set_stage("Boyut sınırları hesaplanıyor…".into());
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                let result =
+                    helper::bounds(disk, target.to_string()).and_then(|b| view.limit_resize(b));
+                let connected = helper::connected();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_authorized(connected);
+                    ui.set_busy(false);
+                    ui.set_stage("".into());
+                    match result {
+                        Ok(bounds) => {
+                            ui.on_resize_preview(move |text, gb, ratio| {
+                                resize_preview(bounds, &text, gb, ratio)
+                            });
+                            ui.invoke_open_resize();
+                        }
+                        Err(e) => ui.set_feedback(e.into()),
+                    }
+                });
+            });
         }
     });
     ui.on_operate({
@@ -321,7 +592,7 @@ fn bind_drives(ui: &MainWindow, list: Vec<Drive>) {
                 confirmation: confirmation.to_string(),
                 filesystem: filesystem.to_string(),
                 label: label.to_string(),
-                allocation: partitions::Layout::new(&disk)
+                allocation: partitions::Layout::new(&queue.lock().unwrap().preview(&disk).disk)
                     .and_then(|layout| layout.region(region))
                     .and_then(|gap| gap.sized(&size, false, -1.)),
             };
@@ -329,39 +600,43 @@ fn bind_drives(ui: &MainWindow, list: Vec<Drive>) {
                 "mount" => "Bağlama durumu güncellendi",
                 "eject" => "Disk güvenle çıkarıldı",
                 _ if !ui.get_authorized() => return,
-                "create" => "Bölüm oluşturuldu",
-                "format" => "Bölüm biçimlendirildi",
-                "delete" => "Bölüm silindi",
+                "resize" | "create" | "format" | "delete" => {
+                    let mut batch = queue.lock().unwrap();
+                    match pending::Entry::new(disk.clone(), req, &size)
+                        .and_then(|entry| batch.enqueue(entry))
+                    {
+                        Ok(()) => {
+                            show_partitions(&ui, &disk, &batch);
+                            show_queue(&ui, &batch);
+                            ui.set_feedback("".into());
+                        }
+                        Err(e) => ui.set_feedback(e.into()),
+                    }
+                    return;
+                }
                 _ => return,
             };
             ui.set_busy(true);
             ui.set_feedback("".into());
-            ui.set_stage("Aygıt doğrulanıyor…".into());
+            ui.set_stage("Bağlantı güncelleniyor…".into());
             let weak = ui.as_weak();
+            let queue = queue.clone();
             std::thread::spawn(move || {
-                let stage = |text: String| {
-                    let _ = weak.upgrade_in_event_loop(move |ui| ui.set_stage(text.into()));
-                };
-                let local = matches!(req.action.as_str(), "mount" | "eject");
-                let result = if local {
-                    stage("Bağlantı güncelleniyor…".into());
-                    partitions::udisks(&disk, &req)
-                } else {
-                    helper::write(disk.clone(), req, stage)
-                };
-                let lost = !local && !helper::connected();
-                stage("Diskler yenileniyor…".into());
+                let result = partitions::udisks(&disk, &req);
                 partitions::settle();
                 let list = disks::discover();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    if lost {
-                        ui.set_authorized(false);
-                    }
                     ui.set_stage("".into());
                     if result.is_ok() {
                         ui.invoke_notify(success.into());
                     }
-                    update(&ui, list, &disk.name, &result.err().unwrap_or_default());
+                    update(
+                        &ui,
+                        list,
+                        &disk.name,
+                        &result.err().unwrap_or_default(),
+                        queue,
+                    );
                 });
             });
         }
@@ -395,7 +670,13 @@ fn bind_drives(ui: &MainWindow, list: Vec<Drive>) {
     });
 }
 
-fn update(ui: &MainWindow, result: Result<Vec<Drive>, String>, preferred: &str, feedback: &str) {
+fn update(
+    ui: &MainWindow,
+    result: Result<Vec<Drive>, String>,
+    preferred: &str,
+    feedback: &str,
+    queue: Pending,
+) {
     ui.set_selected(-1);
     ui.set_discovery_error(format!("{feedback} Disk bulunamadı.").trim().into());
     let list = result.unwrap_or_else(|error| {
@@ -415,7 +696,7 @@ fn update(ui: &MainWindow, result: Result<Vec<Drive>, String>, preferred: &str, 
 
     ui.set_busy(false);
     let index = list.iter().position(|d| d.name == preferred).unwrap_or(0);
-    bind_drives(ui, list);
+    bind_drives(ui, list, queue);
     ui.invoke_select_drive(index as i32);
     ui.set_feedback(feedback.into());
 }
@@ -440,8 +721,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     slint::set_xdg_app_id("io.github.egehansimarikk.KoonDisk")?;
     deps::refresh(&ui);
     let weak = ui.as_weak();
-    ui.on_recheck(move || deps::refresh(&weak.unwrap()));
+    ui.on_recheck(move || {
+        let ui = weak.unwrap();
+        deps::refresh(&ui);
+        ui.invoke_scan();
+    });
     updater::start(ui.as_weak());
+    let queue = Pending::default();
+    bind_queue(&ui, queue.clone());
     ui.on_scan({
         let weak = ui.as_weak();
 
@@ -452,13 +739,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ui.set_busy(true);
             ui.set_discovery_error("Diskler aranıyor…".into());
+            let queue = queue.clone();
             let preferred = ui.get_disk_name().to_string();
             let weak = ui.as_weak();
 
             std::thread::spawn(move || {
                 let result = disks::discover();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    update(&ui, result, &preferred, "");
+                    update(&ui, result, &preferred, "", queue);
                 });
             });
         }
@@ -509,6 +797,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_presets_and_decimal_input() {
+        let b = resize::Bounds {
+            current: partitions::Extent {
+                start: 1 << 20,
+                len: 1024 << 20,
+            },
+            min_bytes: 512 << 20,
+            max_bytes: 1536 << 20,
+        };
+        for (ratio, mb) in [
+            (0., "536,870912"),
+            (-2., "1073,741824"),
+            (1., "1610,612736"),
+        ] {
+            let v = resize_preview(b, "", true, ratio);
+            assert_eq!(v.mb, mb);
+            assert_eq!(resize_preview(b, &v.gb, true, -1.).mb, mb);
+            assert_eq!(resize_preview(b, mb, false, -1.).mb, mb);
+        }
+        for text in ["0", "-1", "0,536", "1,611", "abc"] {
+            assert!(resize_preview(b, text, true, -1.).mb.is_empty());
+        }
+        assert!(
+            resize_preview(b, "1", true, -1.)
+                .feedback
+                .contains("Kazanılacak")
+        );
+        assert!(
+            resize_preview(b, "1,3", true, -1.)
+                .feedback
+                .contains("Eklenecek")
+        );
+    }
 
     #[test]
     fn full_slider_matches_decimal_header_and_both_units() {

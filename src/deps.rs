@@ -76,6 +76,25 @@ pub fn refresh(ui: &crate::MainWindow) {
     ui.set_install_command(command.into());
 }
 
+// Optional tools are reported on the affected partition only.
+pub fn resize_tools(fs: &str) -> Result<(), String> {
+    let (names, package): (&[&str], _) = match fs {
+        "ext4" => (&["e2fsck", "resize2fs", "dumpe2fs"], "e2fsprogs"),
+        "ntfs" => (&["ntfsresize"], "ntfs-3g"),
+        "fat32" => (&["fatresize", "fsck.fat"], "fatresize, dosfstools"),
+        "btrfs" => (
+            &["btrfs", "mount", "umount", "unshare", "mktemp", "rmdir"],
+            "btrfs-progs, util-linux, coreutils",
+        ),
+        _ => return Err("Bu dosya sistemi desteklenmiyor.".into()),
+    };
+    tool("parted")?;
+    for name in names {
+        tool(name).map_err(|_| format!("{name} bulunamadı ({package})."))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
